@@ -15,6 +15,17 @@ def require_env(name):
     return value
 
 
+def post_state(base_url, token, entity_id, state, attributes):
+    response = requests.post(
+        base_url + "/api/states/" + entity_id,
+        json={"state": str(state), "attributes": attributes},
+        headers={"Authorization": "Bearer " + token},
+        timeout=20,
+    )
+    print(response.text)
+    response.raise_for_status()
+
+
 def run_once():
     pv.debug()
 
@@ -33,6 +44,22 @@ def run_once():
         home_assistant_token = require_env("HOME_ASSISTANT_TOKEN")
     home_assistant_entity_id = os.getenv(
         "HOME_ASSISTANT_ENTITY_ID", "sensor.solar_energy")
+    home_assistant_power_entity_id = os.getenv(
+        "HOME_ASSISTANT_POWER_ENTITY_ID", "sensor.solar_power")
+
+    def send_power(watts):
+        attributes = {
+            "unit_of_measurement": "W",
+            "device_class": "power",
+            "state_class": "measurement",
+            "friendly_name": "Solar Power",
+        }
+        if disable_homeassistant:
+            print("[DRY RUN] Would send to Home Assistant entity '%s': %s W" %
+                  (home_assistant_power_entity_id, watts))
+        else:
+            post_state(home_assistant_url, home_assistant_token,
+                       home_assistant_power_entity_id, watts, attributes)
 
     port = serial.serial_for_url(serial_target, timeout=10, write_timeout=5)
     try:
@@ -44,6 +71,8 @@ def run_once():
         sn = inv.discover()
         if sn is None:
             print("Inverter is not connected.")
+            # The inverter switches off at night, so clear the last daytime reading
+            send_power(0)
             return 1
 
         ok = inv.register(sn)
@@ -68,6 +97,24 @@ def run_once():
         energy_today_wh = int(status["E-Today"] * 1000)
         print("Energy today (Wh):", energy_today_wh)
 
+        # Home Assistant and PVOutput are independent: a failure of one must not block the other
+        ha_ok = True
+        try:
+            if disable_homeassistant:
+                print("[DRY RUN] Would send to Home Assistant entity '%s': %s Wh" %
+                      (home_assistant_entity_id, energy_today_wh))
+            else:
+                post_state(home_assistant_url, home_assistant_token, home_assistant_entity_id, energy_today_wh, {
+                    "unit_of_measurement": "Wh",
+                    "device_class": "energy",
+                    "state_class": "total_increasing",
+                    "friendly_name": "Solar Energy",
+                })
+            send_power(status["Pac"])
+        except requests.RequestException as err:
+            ha_ok = False
+            print("Home Assistant upload failed: %s" % err)
+
         # PVOutput
         pvoutput_payload = {
             "date": time.strftime("%Y%m%d"),
@@ -91,32 +138,7 @@ def run_once():
             )
             print(conn.get_status())
 
-        # Home Assistant
-        ha_payload = {
-            "state": str(energy_today_wh),
-            "attributes": {
-                    "unit_of_measurement": "Wh",
-                "device_class": "energy",
-                        "state_class": "total_increasing",
-                        "friendly_name": "Solar Energy",
-            },
-        }
-        if disable_homeassistant:
-            print(
-                f"[DRY RUN] Would send to Home Assistant entity '{home_assistant_entity_id}':", ha_payload)
-        else:
-            headers = {
-                "Authorization": "Bearer " + home_assistant_token,
-            }
-            response = requests.post(
-                home_assistant_url + "/api/states/" + home_assistant_entity_id,
-                json=ha_payload,
-                headers=headers,
-                timeout=20,
-            )
-            print(response.text)
-            response.raise_for_status()
-        return 0
+        return 0 if ha_ok else 1
     except Exception as inst:
         print("Serial connection or upload failed on %s: %s" %
               (serial_target, inst))
