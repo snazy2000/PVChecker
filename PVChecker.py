@@ -8,6 +8,10 @@ import serial
 from pv import pvoutput
 
 
+# Last daily total read from the inverter, as (date, Wh). Kept in memory only.
+last_energy_today = None
+
+
 def require_env(name):
     value = os.getenv(name)
     if not value:
@@ -27,6 +31,8 @@ def post_state(base_url, token, entity_id, state, attributes):
 
 
 def run_once():
+    global last_energy_today
+
     pv.debug()
 
     serial_target = os.getenv("SERIAL_PORT", "COM6")
@@ -46,6 +52,20 @@ def run_once():
         "HOME_ASSISTANT_ENTITY_ID", "sensor.solar_energy")
     home_assistant_power_entity_id = os.getenv(
         "HOME_ASSISTANT_POWER_ENTITY_ID", "sensor.solar_power")
+
+    def send_energy(energy_wh):
+        attributes = {
+            "unit_of_measurement": "Wh",
+            "device_class": "energy",
+            "state_class": "total_increasing",
+            "friendly_name": "Solar Energy",
+        }
+        if disable_homeassistant:
+            print("[DRY RUN] Would send to Home Assistant entity '%s': %s Wh" %
+                  (home_assistant_entity_id, energy_wh))
+        else:
+            post_state(home_assistant_url, home_assistant_token,
+                       home_assistant_entity_id, energy_wh, attributes)
 
     def send_power(watts):
         attributes = {
@@ -73,6 +93,10 @@ def run_once():
             print("Inverter is not connected.")
             # The inverter switches off at night, so clear the last daytime reading
             send_power(0)
+            # Home Assistant forgets posted states when it restarts, so repeat today's total.
+            # Never repeat an earlier day's total: it would be counted as today's energy.
+            if last_energy_today and last_energy_today[0] == time.strftime("%Y%m%d"):
+                send_energy(last_energy_today[1])
             return 1
 
         ok = inv.register(sn)
@@ -96,20 +120,12 @@ def run_once():
         status = dict(status)
         energy_today_wh = int(status["E-Today"] * 1000)
         print("Energy today (Wh):", energy_today_wh)
+        last_energy_today = (time.strftime("%Y%m%d"), energy_today_wh)
 
         # Home Assistant and PVOutput are independent: a failure of one must not block the other
         ha_ok = True
         try:
-            if disable_homeassistant:
-                print("[DRY RUN] Would send to Home Assistant entity '%s': %s Wh" %
-                      (home_assistant_entity_id, energy_today_wh))
-            else:
-                post_state(home_assistant_url, home_assistant_token, home_assistant_entity_id, energy_today_wh, {
-                    "unit_of_measurement": "Wh",
-                    "device_class": "energy",
-                    "state_class": "total_increasing",
-                    "friendly_name": "Solar Energy",
-                })
+            send_energy(energy_today_wh)
             send_power(status["Pac"])
         except requests.RequestException as err:
             ha_ok = False
